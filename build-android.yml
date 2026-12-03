@@ -1,0 +1,748 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.9 }
+      - name: write settings.gradle.kts
+        run: |
+          mkdir -p android
+          cat > android/settings.gradle.kts <<'XLEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ExitRelay"
+          include(":app")
+          XLEOF
+      - name: write build.gradle.kts
+        run: |
+          mkdir -p android
+          cat > android/build.gradle.kts <<'XLEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          XLEOF
+      - name: write gradle.properties
+        run: |
+          mkdir -p android
+          cat > android/gradle.properties <<'XLEOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          XLEOF
+      - name: write build.gradle.kts
+        run: |
+          mkdir -p android/app
+          cat > android/app/build.gradle.kts <<'XLEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.exitrelay.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.exitrelay.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug") // installable APK; use your own key for Play Store
+                  }
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          XLEOF
+      - name: write AndroidManifest.xml
+        run: |
+          mkdir -p android/app/src/main
+          cat > android/app/src/main/AndroidManifest.xml <<'XLEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="ExitRelay"
+                  android:allowBackup="false"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".RelayVpnService" android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          XLEOF
+      - name: write Protocol.kt
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/exitrelay/app
+          cat > android/app/src/main/kotlin/com/exitrelay/app/Protocol.kt <<'XLEOF'
+          package com.exitrelay.app
+
+          import java.nio.ByteBuffer
+          import javax.crypto.Mac
+          import javax.crypto.spec.SecretKeySpec
+
+          /** Kotlin port of exitrelay/protocol.py (v2). Header: "XL" ver type sid(4) seq(4). */
+          object Proto {
+              const val VER = 2
+              const val HDR = 12
+              const val TAG = 8
+              const val T_HELLO = 1
+              const val T_ACK = 2
+              const val T_IP_UP = 3
+              const val T_IP_DOWN = 4
+              const val T_PING = 5
+              const val T_PONG = 6
+              const val F_MULTIPATH = 1
+
+              fun pack(type: Int, sid: Int, seq: Int, payload: ByteArray = ByteArray(0)): ByteArray =
+                  ByteBuffer.allocate(HDR + payload.size)
+                      .put('X'.code.toByte()).put('L'.code.toByte())
+                      .put(VER.toByte()).put(type.toByte()).putInt(sid).putInt(seq).put(payload).array()
+
+              fun isValid(d: ByteArray, n: Int) =
+                  n >= HDR && d[0] == 'X'.code.toByte() && d[1] == 'L'.code.toByte() && d[2].toInt() == VER
+
+              fun type(d: ByteArray) = d[3].toInt()
+              fun sid(d: ByteArray) = ByteBuffer.wrap(d, 4, 4).int
+              fun seq(d: ByteArray) = ByteBuffer.wrap(d, 8, 4).int
+          }
+
+          class Codec(private val key: ByteArray) {
+              private val mac = ThreadLocal.withInitial {
+                  Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }
+              }
+
+              private fun hmac(data: ByteArray, len: Int): ByteArray {
+                  val m = mac.get()!!
+                  m.update(data, 0, len)
+                  return m.doFinal()
+              }
+
+              fun hello(sid: Int, flags: Int): ByteArray {
+                  val ts = System.currentTimeMillis()
+                  val msg = ByteBuffer.allocate(5 + 4 + 8 + 1).put("hello".toByteArray())
+                      .putInt(sid).putLong(ts).put(flags.toByte()).array()
+                  val tag = hmac(msg, msg.size).copyOf(16)
+                  val body = ByteBuffer.allocate(8 + 1 + 16).putLong(ts).put(flags.toByte()).put(tag).array()
+                  return Proto.pack(Proto.T_HELLO, sid, 0, body)
+              }
+
+              fun seal(type: Int, sid: Int, seq: Int, ip: ByteArray, len: Int): ByteArray {
+                  val total = Proto.HDR + len + Proto.TAG
+                  val bb = ByteBuffer.allocate(total)
+                  bb.put('X'.code.toByte()).put('L'.code.toByte()).put(Proto.VER.toByte()).put(type.toByte())
+                      .putInt(sid).putInt(seq).put(ip, 0, len)
+                  val out = bb.array()
+                  System.arraycopy(hmac(out, total - Proto.TAG), 0, out, total - Proto.TAG, Proto.TAG)
+                  return out
+              }
+
+              /** Verifies tag; returns the raw IP packet or null. */
+              fun open(d: ByteArray, n: Int): ByteArray? {
+                  if (n < Proto.HDR + Proto.TAG + 20) return null
+                  val expect = hmac(d, n - Proto.TAG)
+                  var diff = 0
+                  for (i in 0 until Proto.TAG) diff = diff or (expect[i].toInt() xor d[n - Proto.TAG + i].toInt())
+                  if (diff != 0) return null
+                  return d.copyOfRange(Proto.HDR, n - Proto.TAG)
+              }
+          }
+          XLEOF
+      - name: write Booster.kt
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/exitrelay/app
+          cat > android/app/src/main/kotlin/com/exitrelay/app/Booster.kt <<'XLEOF'
+          package com.exitrelay.app
+
+          import android.content.Context
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.PowerManager
+
+          /**
+           * Real, supported boosts only: low-latency Wi-Fi lock (stops Wi-Fi power-save
+           * from adding jitter) and a CPU wake lock (keeps the tunnel threads running
+           * with the screen dimmed). It cannot make the network itself faster.
+           */
+          class Booster(ctx: Context) {
+              private val app = ctx.applicationContext
+              private var wifi: WifiManager.WifiLock? = null
+              private var cpu: PowerManager.WakeLock? = null
+
+              @Suppress("DEPRECATION")
+              fun start() {
+                  try {
+                      val wm = app.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                      val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                      else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                      wifi = wm.createWifiLock(mode, "exitrelay:wifi").apply { setReferenceCounted(false); acquire() }
+                      val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+                      cpu = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "exitrelay:cpu")
+                          .apply { setReferenceCounted(false); acquire() }
+                  } catch (_: Exception) { }
+              }
+
+              fun stop() {
+                  try { wifi?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
+                  try { cpu?.takeIf { it.isHeld }?.release() } catch (_: Exception) { }
+                  wifi = null; cpu = null
+              }
+          }
+          XLEOF
+      - name: write Prefs.kt
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/exitrelay/app
+          cat > android/app/src/main/kotlin/com/exitrelay/app/Prefs.kt <<'XLEOF'
+          package com.exitrelay.app
+
+          import android.content.Context
+          import android.content.SharedPreferences
+
+          object Prefs {
+              private lateinit var sp: SharedPreferences
+              fun init(ctx: Context) { sp = ctx.getSharedPreferences("xl", Context.MODE_PRIVATE) }
+
+              var host: String get() = sp.getString("host", "") ?: ""; set(v) = sp.edit().putString("host", v).apply()
+              var port: String get() = sp.getString("port", "4000") ?: "4000"; set(v) = sp.edit().putString("port", v).apply()
+              var key: String get() = sp.getString("key", "") ?: ""; set(v) = sp.edit().putString("key", v).apply()
+              var pkg: String get() = sp.getString("pkg", "") ?: ""; set(v) = sp.edit().putString("pkg", v).apply()
+              var multipath: Boolean get() = sp.getBoolean("mp", true); set(v) = sp.edit().putBoolean("mp", v).apply()
+              var boost: Boolean get() = sp.getBoolean("boost", true); set(v) = sp.edit().putBoolean("boost", v).apply()
+          }
+          XLEOF
+      - name: write RelayVpnService.kt
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/exitrelay/app
+          cat > android/app/src/main/kotlin/com/exitrelay/app/RelayVpnService.kt <<'XLEOF'
+          package com.exitrelay.app
+
+          import android.content.Intent
+          import android.net.ConnectivityManager
+          import android.net.Network
+          import android.net.NetworkCapabilities
+          import android.net.NetworkRequest
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import kotlinx.coroutines.flow.MutableStateFlow
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.net.InetSocketAddress
+          import java.nio.ByteBuffer
+          import java.security.SecureRandom
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+          import java.util.concurrent.atomic.AtomicLong
+
+          enum class Status { Idle, Connecting, Connected, Error }
+          data class PathStat(val name: String, val rttMs: Int, val lossPct: Int)
+          data class VpnState(
+              val status: Status = Status.Idle, val message: String = "",
+              val paths: List<PathStat> = emptyList(), val upBytes: Long = 0, val downBytes: Long = 0,
+              val dups: Long = 0, val ip: String = "",
+          )
+
+          /** Per-app VPN: only the selected game's traffic enters the tunnel. */
+          class RelayVpnService : VpnService() {
+              companion object {
+                  val state = MutableStateFlow(VpnState())
+                  const val ACTION_START = "start"
+                  const val ACTION_STOP = "stop"
+              }
+
+              private class Path(val name: String, val sock: DatagramSocket) {
+                  @Volatile var rtt = -1
+                  val sent = AtomicLong(); val recv = AtomicLong()
+                  fun send(d: ByteArray) { try { sock.send(DatagramPacket(d, d.size)) } catch (_: Exception) { } }
+              }
+
+              @Volatile private var running = false
+              private var worker: Thread? = null
+              private var tun: ParcelFileDescriptor? = null
+              private val paths = ArrayList<Path>()
+              private val callbacks = ArrayList<ConnectivityManager.NetworkCallback>()
+              private var booster: Booster? = null
+              @Volatile private var tunOut: FileOutputStream? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) { shutdown(); return START_NOT_STICKY }
+                  if (running) return START_NOT_STICKY
+                  val host = intent?.getStringExtra("host") ?: return START_NOT_STICKY
+                  val port = intent.getIntExtra("port", 4000)
+                  val key = intent.getStringExtra("key") ?: ""
+                  val pkg = intent.getStringExtra("pkg") ?: ""
+                  val mp = intent.getBooleanExtra("mp", true)
+                  val boost = intent.getBooleanExtra("boost", true)
+                  running = true
+                  state.value = VpnState(Status.Connecting)
+                  worker = Thread {
+                      try { runTunnel(host, port, key.toByteArray(), pkg, mp, boost) }
+                      catch (e: Exception) { if (running) state.value = VpnState(Status.Error, e.message ?: "خطأ غير معروف") }
+                      finally { cleanup() }
+                  }.also { it.start() }
+                  return START_NOT_STICKY
+              }
+
+              override fun onRevoke() { shutdown() }
+              override fun onDestroy() { shutdown() }
+
+              private fun shutdown() {
+                  running = false
+                  try { tun?.close() } catch (_: Exception) { }
+                  paths.forEach { try { it.sock.close() } catch (_: Exception) { } }
+                  if (state.value.status != Status.Error) state.value = VpnState()
+                  stopSelf()
+              }
+
+              private fun cleanup() {
+                  running = false
+                  val cm = getSystemService(ConnectivityManager::class.java)
+                  callbacks.forEach { try { cm.unregisterNetworkCallback(it) } catch (_: Exception) { } }
+                  callbacks.clear()
+                  booster?.stop(); booster = null
+                  try { tun?.close() } catch (_: Exception) { }
+                  paths.forEach { try { it.sock.close() } catch (_: Exception) { } }
+                  paths.clear(); tunOut = null
+                  if (state.value.status == Status.Connected || state.value.status == Status.Connecting) state.value = VpnState()
+              }
+
+              /** Ask Android for Wi-Fi and mobile-data networks at the same time. */
+              private fun acquireNetworks(): List<Pair<String, Network>> {
+                  val cm = getSystemService(ConnectivityManager::class.java)
+                  val found = ConcurrentHashMap<String, Network>()
+                  val latch = CountDownLatch(2)
+                  for ((name, transport) in listOf("Wi-Fi" to NetworkCapabilities.TRANSPORT_WIFI,
+                      "بيانات الجوال" to NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                      val cb = object : ConnectivityManager.NetworkCallback() {
+                          override fun onAvailable(network: Network) { if (found.putIfAbsent(name, network) == null) latch.countDown() }
+                      }
+                      try {
+                          cm.requestNetwork(NetworkRequest.Builder().addTransportType(transport)
+                              .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(), cb)
+                          callbacks.add(cb)
+                      } catch (_: Exception) { latch.countDown() }
+                  }
+                  latch.await(3, TimeUnit.SECONDS)
+                  return listOf("Wi-Fi", "بيانات الجوال").mapNotNull { n -> found[n]?.let { n to it } }
+              }
+
+              private fun runTunnel(host: String, port: Int, key: ByteArray, pkg: String, mp: Boolean, boost: Boolean) {
+                  if (pkg.isEmpty()) throw IllegalStateException("اختر اللعبة أولاً")
+                  if (host.isEmpty() || key.size < 16) throw IllegalStateException("أدخل عنوان السيرفر ومفتاح (16 حرف على الأقل)")
+                  val codec = Codec(key)
+                  val sid = SecureRandom().nextInt()
+
+                  // 1) open sockets, one per network (MultiPath) or a single default one
+                  val nets = if (mp) acquireNetworks() else emptyList()
+                  if (nets.isEmpty()) {
+                      val s = DatagramSocket(); protect(s)
+                      s.connect(InetSocketAddress(InetAddress.getByName(host), port))
+                      paths.add(Path("الافتراضي", s))
+                  } else for ((name, net) in nets) {
+                      val s = DatagramSocket(); protect(s); net.bindSocket(s)
+                      s.connect(InetSocketAddress(net.getByName(host), port))
+                      paths.add(Path(name, s))
+                  }
+
+                  // 2) receivers + HELLO handshake
+                  val ack = CountDownLatch(1)
+                  var assigned = ""; var mtu = 1280
+                  val seen = HashSet<Int>(); val order = ArrayDeque<Int>()
+                  val up = AtomicLong(); val down = AtomicLong(); val dups = AtomicLong()
+                  for (p in paths) Thread {
+                      val buf = ByteArray(2048); val pk = DatagramPacket(buf, buf.size)
+                      while (running) {
+                          try { p.sock.receive(pk) } catch (_: Exception) { break }
+                          val n = pk.length
+                          if (!Proto.isValid(buf, n)) continue
+                          when (Proto.type(buf)) {
+                              Proto.T_ACK -> if (Proto.sid(buf) == sid && n >= Proto.HDR + 10) {
+                                  val bb = ByteBuffer.wrap(buf, Proto.HDR, 10)
+                                  val a = ByteArray(4); bb.get(a); bb.position(bb.position() + 4)
+                                  assigned = InetAddress.getByAddress(a).hostAddress ?: ""
+                                  mtu = bb.short.toInt() and 0xFFFF
+                                  ack.countDown()
+                              }
+                              Proto.T_PONG -> if (n >= Proto.HDR + 8) {
+                                  p.rtt = ((System.nanoTime() - ByteBuffer.wrap(buf, Proto.HDR, 8).long) / 1_000_000).toInt()
+                                  p.recv.incrementAndGet()
+                              }
+                              Proto.T_IP_DOWN -> {
+                                  if (Proto.sid(buf) != sid) continue
+                                  val ip = codec.open(buf, n) ?: continue
+                                  val seq = Proto.seq(buf)
+                                  val dup = synchronized(seen) {
+                                      if (!seen.add(seq)) true else {
+                                          order.addLast(seq); if (order.size > 4096) seen.remove(order.removeFirst()); false
+                                      }
+                                  }
+                                  if (dup) { dups.incrementAndGet(); continue }
+                                  down.addAndGet(ip.size.toLong())
+                                  try { tunOut?.write(ip) } catch (_: Exception) { }
+                              }
+                          }
+                      }
+                  }.also { it.isDaemon = true }.start()
+
+                  val hello = codec.hello(sid, if (mp) Proto.F_MULTIPATH else 0)
+                  var tries = 0
+                  while (running && !ack.await(1, TimeUnit.SECONDS)) {
+                      if (++tries >= 4) throw IllegalStateException("السيرفر لا يرد. تأكد من العنوان والمنفذ والمفتاح")
+                      paths.forEach { it.send(hello) }
+                      if (tries == 1) paths.forEach { it.send(hello) }
+                  }
+                  if (!running) return
+
+                  // 3) per-app VPN: only the game's packets go through the tunnel
+                  val b = Builder().setSession("ExitRelay").addAddress(assigned, 32).addRoute("0.0.0.0", 0)
+                      .setMtu(mtu).addDnsServer("1.1.1.1").addDnsServer("8.8.8.8").setBlocking(true)
+                  b.addAllowedApplication(pkg)
+                  tun = b.establish() ?: throw IllegalStateException("تم رفض إذن الـ VPN")
+                  val fd = tun!!.fileDescriptor
+                  val input = FileInputStream(fd); tunOut = FileOutputStream(fd)
+                  if (boost) { booster = Booster(this).also { it.start() } }
+                  state.value = VpnState(Status.Connected, ip = assigned)
+
+                  // 4) ping + stats
+                  Thread {
+                      while (running) {
+                          for (p in paths) {
+                              p.sent.incrementAndGet()
+                              p.send(Proto.pack(Proto.T_PING, sid, 0, ByteBuffer.allocate(8).putLong(System.nanoTime()).array()))
+                          }
+                          Thread.sleep(1000)
+                          state.value = state.value.copy(
+                              paths = paths.map { p ->
+                                  val s = p.sent.get(); val loss = if (s > 0) (100 - (p.recv.get() * 100 / s)).toInt().coerceIn(0, 100) else 0
+                                  PathStat(p.name, p.rtt, loss)
+                              }, upBytes = up.get(), downBytes = down.get(), dups = dups.get())
+                      }
+                  }.also { it.isDaemon = true }.start()
+
+                  // 5) game -> relay
+                  val buf = ByteArray(32767); var seq = 0
+                  while (running) {
+                      val n = try { input.read(buf) } catch (_: Exception) { break }
+                      if (n <= 0) continue
+                      val dg = codec.seal(Proto.T_IP_UP, sid, ++seq, buf, n)
+                      up.addAndGet(n.toLong())
+                      for (p in paths) p.send(dg)
+                  }
+              }
+          }
+          XLEOF
+      - name: write MainActivity.kt
+        run: |
+          mkdir -p android/app/src/main/kotlin/com/exitrelay/app
+          cat > android/app/src/main/kotlin/com/exitrelay/app/MainActivity.kt <<'XLEOF'
+          package com.exitrelay.app
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.animation.core.*
+          import androidx.compose.foundation.BorderStroke
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.CircleShape
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.alpha
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.draw.scale
+          import androidx.compose.ui.graphics.Brush
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.ImageBitmap
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalLayoutDirection
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.LayoutDirection
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.core.graphics.drawable.toBitmap
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+
+          private val Bg = Color(0xFF0A0E13)
+          private val Card = Color(0xFF121922)
+          private val Line = Color(0xFF1F2A36)
+          private val Accent = Color(0xFF19E68C)
+          private val Warn = Color(0xFFFFB020)
+          private val Bad = Color(0xFFFF5470)
+          private val Muted = Color(0xFF8795A6)
+
+          data class Config(val host: String, val port: Int, val key: String, val pkg: String, val mp: Boolean, val boost: Boolean)
+          data class AppItem(val label: String, val pkg: String, val icon: ImageBitmap)
+
+          class MainActivity : ComponentActivity() {
+              private var pending: (() -> Unit)? = null
+              private val vpnPrepare = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                  if (it.resultCode == RESULT_OK) pending?.invoke()
+                  pending = null
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Prefs.init(this)
+                  setContent { App(::connect, ::disconnect) }
+              }
+
+              private fun connect(c: Config) {
+                  val start = {
+                      startService(Intent(this, RelayVpnService::class.java).setAction(RelayVpnService.ACTION_START)
+                          .putExtra("host", c.host).putExtra("port", c.port).putExtra("key", c.key)
+                          .putExtra("pkg", c.pkg).putExtra("mp", c.mp).putExtra("boost", c.boost))
+                      Unit
+                  }
+                  val prep = VpnService.prepare(this)
+                  if (prep == null) start() else { pending = start; vpnPrepare.launch(prep) }
+                  // Ask once to be exempt from battery optimisation so the tunnel is never throttled.
+                  val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                  if (c.boost && !pm.isIgnoringBatteryOptimizations(packageName)) {
+                      try {
+                          startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                      } catch (_: Exception) { }
+                  }
+              }
+
+              private fun disconnect() {
+                  startService(Intent(this, RelayVpnService::class.java).setAction(RelayVpnService.ACTION_STOP))
+              }
+          }
+
+          private fun loadApps(ctx: Context): List<AppItem> {
+              val pm = ctx.packageManager
+              val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+              return pm.queryIntentActivities(i, 0).map {
+                  AppItem(it.loadLabel(pm).toString(), it.activityInfo.packageName,
+                      it.loadIcon(pm).toBitmap(96, 96).asImageBitmap())
+              }.filter { it.pkg != ctx.packageName }.distinctBy { it.pkg }.sortedBy { it.label.lowercase() }
+          }
+
+          private fun fmt(b: Long): String = when {
+              b < 1024 -> "$b B"; b < 1024 * 1024 -> "%.1f KB".format(b / 1024.0); else -> "%.1f MB".format(b / 1048576.0)
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun App(onConnect: (Config) -> Unit, onDisconnect: () -> Unit) {
+              val ctx = LocalContext.current
+              val st by RelayVpnService.state.collectAsState()
+              var host by remember { mutableStateOf(Prefs.host) }
+              var port by remember { mutableStateOf(Prefs.port) }
+              var key by remember { mutableStateOf(Prefs.key) }
+              var pkg by remember { mutableStateOf(Prefs.pkg) }
+              var mp by remember { mutableStateOf(Prefs.multipath) }
+              var boost by remember { mutableStateOf(Prefs.boost) }
+              var picker by remember { mutableStateOf(false) }
+              var apps by remember { mutableStateOf<List<AppItem>>(emptyList()) }
+              LaunchedEffect(Unit) { apps = withContext(Dispatchers.Default) { loadApps(ctx) } }
+              val game = apps.firstOrNull { it.pkg == pkg }
+              val on = st.status == Status.Connected
+              val busy = st.status == Status.Connecting
+              val pulse by rememberInfiniteTransition(label = "p").animateFloat(
+                  1f, 1.08f, infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "s")
+
+              CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                  MaterialTheme(colorScheme = darkColorScheme(primary = Accent, background = Bg, surface = Card)) {
+                      Column(Modifier.fillMaxSize().background(Bg).statusBarsPadding().navigationBarsPadding().imePadding()
+                          .verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text("EXIT", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Black)
+                              Text("RELAY", color = Accent, fontSize = 26.sp, fontWeight = FontWeight.Black)
+                              Spacer(Modifier.weight(1f))
+                              Text(when (st.status) { Status.Connected -> "متصل"; Status.Connecting -> "جارِ الاتصال…"
+                                  Status.Error -> "خطأ"; else -> "غير متصل" },
+                                  color = when (st.status) { Status.Connected -> Accent; Status.Error -> Bad; else -> Muted }, fontSize = 14.sp)
+                          }
+
+                          // Connect button
+                          Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+                              Box(Modifier.size(190.dp).scale(if (on || busy) pulse else 1f).clip(CircleShape)
+                                  .background(Brush.radialGradient(listOf(
+                                      (if (on) Accent else Color(0xFF263241)).copy(alpha = if (on) 0.35f else 0.6f), Color.Transparent)))
+                                  .padding(14.dp).clip(CircleShape)
+                                  .background(if (on) Accent else Card)
+                                  .clickable(enabled = !busy) {
+                                      if (on) onDisconnect() else {
+                                          Prefs.host = host.trim(); Prefs.port = port; Prefs.key = key; Prefs.pkg = pkg
+                                          Prefs.multipath = mp; Prefs.boost = boost
+                                          onConnect(Config(host.trim(), port.toIntOrNull() ?: 4000, key, pkg, mp, boost))
+                                      }
+                                  }, contentAlignment = Alignment.Center) {
+                                  Text(if (on) "إيقاف" else if (busy) "…" else "تشغيل",
+                                      color = if (on) Bg else Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                              }
+                          }
+                          if (st.status == Status.Error) Text(st.message, color = Bad, fontSize = 13.sp)
+
+                          // Game
+                          Panel {
+                              Text("اللعبة", color = Muted, fontSize = 12.sp)
+                              Row(Modifier.fillMaxWidth().clickable(enabled = !on && !busy) { picker = true }.padding(top = 8.dp),
+                                  verticalAlignment = Alignment.CenterVertically) {
+                                  if (game != null) Image(game.icon, null, Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)))
+                                  else Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(Line))
+                                  Spacer(Modifier.width(12.dp))
+                                  Column(Modifier.weight(1f)) {
+                                      Text(game?.label ?: "اختر اللعبة", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                      Text("فقط هذه اللعبة تمر عبر السيرفر، وباقي التطبيقات لا تتأثر",
+                                          color = Muted, fontSize = 11.sp)
+                                  }
+                                  Text("تغيير", color = Accent, fontSize = 13.sp)
+                              }
+                          }
+
+                          // Live stats
+                          if (on) Panel {
+                              Text("المسارات المباشرة", color = Muted, fontSize = 12.sp)
+                              Spacer(Modifier.height(8.dp))
+                              st.paths.forEach { p ->
+                                  Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                      Text(p.name, color = Color.White, modifier = Modifier.weight(1f))
+                                      Text(if (p.rttMs < 0) "—" else "${p.rttMs} ms",
+                                          color = when { p.rttMs < 0 -> Muted; p.rttMs < 50 -> Accent; p.rttMs < 100 -> Warn; else -> Bad },
+                                          fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                      Text("   فقد ${p.lossPct}%", color = Muted, fontSize = 12.sp)
+                                  }
+                              }
+                              HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Line)
+                              Row {
+                                  Text("↑ ${fmt(st.upBytes)}", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                  Text("↓ ${fmt(st.downBytes)}", color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                  Text("مكرر محذوف ${st.dups}", color = Muted, fontSize = 12.sp)
+                              }
+                          }
+
+                          // Options
+                          Panel {
+                              ToggleRow("MultiPath (واي فاي + بيانات)", "يرسل كل حزمة عبر الشبكتين ويقلل الفقد", mp, !on && !busy) { mp = it }
+                              HorizontalDivider(Modifier.padding(vertical = 10.dp), color = Line)
+                              ToggleRow("معزّز الأداء", "قفل واي فاي منخفض التأخير + منع إيقاف المعالج", boost, !on && !busy) { boost = it }
+                          }
+
+                          // Server
+                          Panel {
+                              Text("السيرفر", color = Muted, fontSize = 12.sp)
+                              Spacer(Modifier.height(8.dp))
+                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  OutlinedTextField(host, { host = it }, Modifier.weight(1f), singleLine = true, enabled = !on && !busy,
+                                      label = { Text("العنوان (IP)") })
+                                  OutlinedTextField(port, { port = it.filter(Char::isDigit) }, Modifier.width(92.dp), singleLine = true,
+                                      enabled = !on && !busy, label = { Text("المنفذ") })
+                              }
+                              Spacer(Modifier.height(8.dp))
+                              OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), singleLine = true, enabled = !on && !busy,
+                                  label = { Text("المفتاح السري") }, visualTransformation = PasswordVisualTransformation())
+                          }
+                          Spacer(Modifier.height(12.dp))
+                      }
+
+                      if (picker) AlertDialog(onDismissRequest = { picker = false }, containerColor = Card,
+                          confirmButton = { TextButton({ picker = false }) { Text("إغلاق") } },
+                          title = { Text("اختر اللعبة") },
+                          text = {
+                              var q by remember { mutableStateOf("") }
+                              Column {
+                                  OutlinedTextField(q, { q = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("بحث") })
+                                  LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                                      items(apps.filter { it.label.contains(q, true) }, key = { it.pkg }) { a ->
+                                          Row(Modifier.fillMaxWidth().clickable { pkg = a.pkg; picker = false }.padding(vertical = 8.dp),
+                                              verticalAlignment = Alignment.CenterVertically) {
+                                              Image(a.icon, null, Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)))
+                                              Spacer(Modifier.width(12.dp))
+                                              Text(a.label, color = Color.White)
+                                          }
+                                      }
+                                  }
+                              }
+                          })
+                  }
+              }
+          }
+
+          @Composable
+          private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+              Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Card)
+                  .padding(16.dp), content = content)
+          }
+
+          @Composable
+          private fun ToggleRow(title: String, sub: String, v: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+              Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.alpha(if (enabled) 1f else 0.6f)) {
+                  Column(Modifier.weight(1f)) {
+                      Text(title, color = Color.White, fontWeight = FontWeight.SemiBold)
+                      Text(sub, color = Muted, fontSize = 11.sp)
+                  }
+                  Switch(v, onChange, enabled = enabled,
+                      colors = SwitchDefaults.colors(checkedTrackColor = Accent, checkedThumbColor = Bg))
+              }
+          }
+          XLEOF
+      - run: gradle -p android assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ExitRelay-apk
+          path: android/app/build/outputs/apk/release/*.apk
